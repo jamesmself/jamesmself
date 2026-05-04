@@ -106,10 +106,10 @@ function resolveAudioPath(audioUrl: string): string {
 }
 
 /**
- * Prepare a local audio file for Gradio upload.
- * Copies the file into app/temp/gradio/ref-{timestamp}/ which Gradio treats
- * as its upload folder (GRADIO_TEMP_DIR is set to app/temp/gradio/ in
- * acestep_v15_pipeline.py so both sides agree on the same directory).
+ * Prepare a local audio file for Gradio.
+ * Uploads through Gradio's /upload HTTP endpoint so the file is registered
+ * in Gradio's session and passes the _check_allowed() security check in
+ * Gradio 6.x (which requires files to live inside get_upload_folder()).
  */
 async function prepareAudioFile(audioUrl: string | undefined): Promise<unknown> {
   if (!audioUrl) return null;
@@ -119,12 +119,18 @@ async function prepareAudioFile(audioUrl: string | undefined): Promise<unknown> 
   try {
     if (existsSync(filePath)) {
       const filename = path.basename(filePath);
-      const gradioTmpDir = path.resolve(ACESTEP_DIR, '..', 'temp', 'gradio', `ref-${Date.now()}`);
-      await mkdir(gradioTmpDir, { recursive: true });
-      const tmpPath = path.join(gradioTmpDir, filename);
-      await copyFile(filePath, tmpPath);
+      const fileBuffer = await readFile(filePath);
+      const blob = new Blob([fileBuffer]);
+      const form = new FormData();
+      form.append('files', blob, filename);
+
+      const response = await fetch(`${ACESTEP_API}/upload`, { method: 'POST', body: form });
+      if (!response.ok) {
+        throw new Error(`Gradio /upload returned ${response.status}`);
+      }
+      const uploaded = (await response.json()) as string[];
       return {
-        path: tmpPath,
+        path: uploaded[0],
         orig_name: filename,
         meta: { _type: 'gradio.FileData' },
       };
