@@ -1,0 +1,18 @@
+--- a/ACE-Step-1.5/acestep/acestep_v15_pipeline.py
++++ b/ACE-Step-1.5/acestep/acestep_v15_pipeline.py
+@@ -42,6 +42,14 @@ for proxy_var in [
+ # Force torchaudio to use ffmpeg backend (torchcodec not available on XPU/Windows)
+ os.environ["TORCHAUDIO_USE_BACKEND"] = "ffmpeg"
+
++# Align Gradio's upload folder with the Node.js server's staging directory.
++# prepareAudioFile() in the Express server copies audio into app/temp/gradio/
++# before passing it to Gradio. Gradio 6.x validates that inputs were uploaded
++# through its own /upload endpoint by checking the file lives inside
++# get_upload_folder(). Setting GRADIO_TEMP_DIR here makes both sides agree on
++# that folder, so the security check passes without any HTTP round-trip.
++_app_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++_gradio_temp = os.path.join(_app_root, "temp", "gradio")
++os.makedirs(_gradio_temp, exist_ok=True)
++os.environ.setdefault("GRADIO_TEMP_DIR", _gradio_temp)
++
+ # Initialize comfy-aimdo CUDA memory manager BEFORE importing torch.

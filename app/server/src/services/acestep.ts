@@ -107,10 +107,9 @@ function resolveAudioPath(audioUrl: string): string {
 
 /**
  * Prepare a local audio file for Gradio upload.
- * Uploads via Gradio's /upload endpoint so the file is registered in Gradio's
- * upload cache. Gradio 6.x requires files to be registered this way before
- * they can be used as component inputs — manually copying to a temp path
- * outside the real upload folder causes InvalidPathError.
+ * Copies the file into app/temp/gradio/ref-{timestamp}/ which Gradio treats
+ * as its upload folder (GRADIO_TEMP_DIR is set to app/temp/gradio/ in
+ * acestep_v15_pipeline.py so both sides agree on the same directory).
  */
 async function prepareAudioFile(audioUrl: string | undefined): Promise<unknown> {
   if (!audioUrl) return null;
@@ -120,15 +119,15 @@ async function prepareAudioFile(audioUrl: string | undefined): Promise<unknown> 
   try {
     if (existsSync(filePath)) {
       const filename = path.basename(filePath);
-      const fileData = await readFile(filePath);
-      const blob = new Blob([fileData]);
-      const client = await getGradioClient();
-      const uploaded = await client.upload([blob], [filename]);
-      if (uploaded && uploaded.length > 0) {
-        return uploaded[0];
-      }
-      console.warn(`[Gradio] Upload returned empty for ${filename}`);
-      return null;
+      const gradioTmpDir = path.resolve(ACESTEP_DIR, '..', 'temp', 'gradio', `ref-${Date.now()}`);
+      await mkdir(gradioTmpDir, { recursive: true });
+      const tmpPath = path.join(gradioTmpDir, filename);
+      await copyFile(filePath, tmpPath);
+      return {
+        path: tmpPath,
+        orig_name: filename,
+        meta: { _type: 'gradio.FileData' },
+      };
     }
     if (audioUrl.startsWith('http')) {
       return handle_file(audioUrl);
@@ -600,8 +599,6 @@ export async function generateMusicViaAPI(params: GenerationParams): Promise<{ j
   activeJobs.set(jobId, job);
   jobQueue.push(jobId);
 
-  // Job queued
-
   // Start processing the queue (will be a no-op if already processing)
   processQueue().catch(err => console.error('Queue processing error:', err));
 
@@ -651,14 +648,8 @@ async function processGenerationViaGradio(
   params: GenerationParams,
   job: ActiveJob,
 ): Promise<void> {
-  // Note: model switching is handled via /switch-model endpoint (Gradio pipeline restart).
-  // The /v1/init API is only available in FastAPI mode (acestep-api), not Gradio pipeline.
-
   const client = await getGradioClient();
   const args = await buildGradioArgs(params);
-
-  const caption = params.style || 'pop music';
-  const prompt = params.customMode ? caption : (params.songDescription || caption);
 
   job.stage = 'generating';
 
@@ -682,25 +673,16 @@ async function processGenerationViaGradio(
     throw new Error(`Gradio returned unexpected data format: ${typeof data}`);
   }
 
-  // Extract audio files from the result
-  // Outputs 0-7: individual audio samples (filepath objects)
-  // Output 8: "All Generated Files" as list[filepath]
-  // Output 9: "Generation Details" (string)
-  // Output 10: "Generation Status" (string)
-  // Output 11: "Seed" (string)
-  const allFiles = data[8]; // list of file objects
+  const allFiles = data[8];
   const genDetails = data[9] as string | undefined;
   const genStatus = data[10] as string | undefined;
   const genSeed = data[11] as string | undefined;
-  // LRC data — find in Gradio outputs
   const lrcData: string[] = [];
   for (let i = 12; i < data.length; i++) {
     const val = data[i];
-    // Check string
     if (typeof val === 'string' && /\[\d{2}:\d{2}/.test(val)) {
       lrcData.push(val);
     }
-    // Check Gradio update object {value: "...", ...}
     if (val && typeof val === 'object' && (val as any).value && typeof (val as any).value === 'string') {
       const v = (val as any).value;
       if (/\[\d{2}:\d{2}/.test(v)) {
@@ -709,7 +691,6 @@ async function processGenerationViaGradio(
     }
   }
 
-  // Collect audio file objects — prefer the "All Generated Files" list
   let audioFileObjects: Array<{ url?: string; path?: string; orig_name?: string }> = [];
 
   if (Array.isArray(allFiles) && allFiles.length > 0) {
@@ -718,7 +699,6 @@ async function processGenerationViaGradio(
     );
   }
 
-  // Fallback: check individual sample outputs (indices 0-7)
   if (audioFileObjects.length === 0) {
     for (let i = 0; i < 8; i++) {
       const fileObj = data[i] as any;
@@ -732,7 +712,6 @@ async function processGenerationViaGradio(
     throw new Error(`Gradio generation returned no audio files. Status: ${genStatus || 'unknown'}. Details: ${genDetails || 'none'}`);
   }
 
-  // Download audio files to local storage
   const audioUrls: string[] = [];
   let actualDuration = 0;
   const audioFormat = params.audioFormat ?? 'mp3';
@@ -752,7 +731,6 @@ async function processGenerationViaGradio(
     audioUrls.push(`/audio/${filename}`);
   }
 
-  // Parse metadata from generation details if available
   const metas = parseGenerationDetails(genDetails);
 
   const finalDuration = actualDuration > 0
@@ -773,7 +751,6 @@ async function processGenerationViaGradio(
     status: 'succeeded',
   };
   job.rawResponse = { genDetails, genStatus };
-  // Completed via Gradio
 }
 
 function isAudioFile(name: string): boolean {
@@ -788,7 +765,6 @@ function parseGenerationDetails(details: string | undefined): {
 } {
   if (!details) return {};
   try {
-    // Generation details may contain key-value pairs
     const bpmMatch = details.match(/BPM:\s*(\d+)/i);
     const durationMatch = details.match(/Duration:\s*([\d.]+)/i);
     const keyMatch = details.match(/Key:\s*([A-G][#b♯♭]?\s*(?:major|minor))/i);
@@ -804,35 +780,19 @@ function parseGenerationDetails(details: string | undefined): {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Job status
-// ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
-// Job status (simplified — no more REST polling for progress)
-// ---------------------------------------------------------------------------
-
 export async function getJobStatus(jobId: string): Promise<JobStatus> {
   const job = activeJobs.get(jobId);
 
   if (!job) {
-    return {
-      status: 'failed',
-      error: 'Job not found',
-    };
+    return { status: 'failed', error: 'Job not found' };
   }
 
   if (job.status === 'succeeded' && job.result) {
-    return {
-      status: 'succeeded',
-      result: job.result,
-    };
+    return { status: 'succeeded', result: job.result };
   }
 
   if (job.status === 'failed') {
-    return {
-      status: 'failed',
-      error: job.error || 'Generation failed',
-    };
+    return { status: 'failed', error: job.error || 'Generation failed' };
   }
 
   const elapsed = Math.floor((Date.now() - job.startTime) / 1000);
@@ -845,7 +805,6 @@ export async function getJobStatus(jobId: string): Promise<JobStatus> {
     };
   }
 
-  // Running — Gradio handles its own queue, we just report estimated time
   return {
     status: job.status,
     etaSeconds: Math.max(0, 180 - elapsed),
@@ -854,15 +813,10 @@ export async function getJobStatus(jobId: string): Promise<JobStatus> {
   };
 }
 
-// Get raw response for debugging
 export function getJobRawResponse(jobId: string): unknown | null {
   const job = activeJobs.get(jobId);
   return job?.rawResponse || null;
 }
-
-// ---------------------------------------------------------------------------
-// Audio helpers (unchanged)
-// ---------------------------------------------------------------------------
 
 export async function getAudioStream(audioPath: string): Promise<Response> {
   if (audioPath.startsWith('http')) {
@@ -884,7 +838,6 @@ export async function getAudioStream(audioPath: string): Promise<Response> {
     }
   }
 
-  // Absolute path — try reading directly from disk (Gradio output files)
   if (audioPath.startsWith('/')) {
     try {
       const buffer = await readFile(audioPath);
@@ -932,11 +885,9 @@ export async function downloadAudioToBuffer(remoteUrl: string): Promise<{ buffer
 }
 
 export function cancelJob(jobId: string): boolean {
-  // Remove from queue if still queued
   const queueIdx = jobQueue.indexOf(jobId);
   if (queueIdx !== -1) {
     jobQueue.splice(queueIdx, 1);
-    // Update positions for remaining jobs
     jobQueue.forEach((id, index) => {
       const queuedJob = activeJobs.get(id);
       if (queuedJob) queuedJob.queuePosition = index + 1;
@@ -954,7 +905,6 @@ export function cancelJob(jobId: string): boolean {
 export function cancelAllJobs(): number {
   let cancelled = 0;
 
-  // Cancel all queued jobs
   while (jobQueue.length > 0) {
     const id = jobQueue.pop()!;
     const job = activeJobs.get(id);
@@ -965,8 +915,6 @@ export function cancelAllJobs(): number {
     }
   }
 
-  // Mark running jobs as failed too (Gradio predict can't be aborted mid-flight,
-  // but the job will be marked as cancelled so the frontend stops polling)
   for (const [id, job] of activeJobs) {
     if (job.status === 'running') {
       job.status = 'failed';
