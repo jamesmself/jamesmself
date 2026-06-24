@@ -107,41 +107,80 @@ function resolveAudioPath(audioUrl: string): string {
 
 /**
  * Prepare a local audio file for Gradio.
- * Uploads through Gradio's /upload HTTP endpoint so the file is registered
- * in Gradio's session and passes the _check_allowed() security check in
- * Gradio 6.x (which requires files to live inside get_upload_folder()).
+ *
+ * Registers the file through the Gradio client so it passes the
+ * _check_allowed() security check in Gradio 6.x.  Files must arrive
+ * via the /upload endpoint (either through client.upload() or a raw
+ * HTTP POST) — paths that were manually placed in a temp directory are
+ * rejected by Gradio 6.x with "was not uploaded by a user".
+ *
+ * Strategy:
+ *   1. client.upload()  — uses the same session as predict(); preferred.
+ *   2. Raw POST to /upload — fallback if the client method is unavailable.
  */
 async function prepareAudioFile(audioUrl: string | undefined): Promise<unknown> {
   if (!audioUrl) return null;
 
-  const filePath = resolveAudioPath(audioUrl);
+  const localPath = resolveAudioPath(audioUrl);
 
   try {
-    if (existsSync(filePath)) {
-      const filename = path.basename(filePath);
-      const fileBuffer = await readFile(filePath);
+    if (existsSync(localPath)) {
+      const filename = path.basename(localPath);
+      const fileBuffer = await readFile(localPath);
+
+      // Attempt 1: use @gradio/client's upload() so the file is registered
+      // in the same session that predict() uses (important for Gradio 6.x).
+      const client = await getGradioClient();
+      if (typeof (client as any).upload === 'function') {
+        try {
+          const file = new File([fileBuffer], filename);
+          const uploadResult = await (client as any).upload([file]) as unknown;
+          const results = Array.isArray(uploadResult) ? uploadResult : [];
+          if (results.length > 0 && results[0]) {
+            const r = results[0];
+            if (typeof r === 'string') {
+              return { path: r, orig_name: filename, meta: { _type: 'gradio.FileData' } };
+            }
+            if (r && typeof r === 'object') {
+              // Already a FileData object; merge in orig_name if missing
+              return { orig_name: filename, meta: { _type: 'gradio.FileData' }, ...(r as object) };
+            }
+          }
+        } catch (clientUploadErr) {
+          console.warn('[Gradio] client.upload() failed, falling back to /upload HTTP:', clientUploadErr);
+        }
+      }
+
+      // Attempt 2: raw HTTP POST to /upload (globally registers the path on the
+      // Gradio server so _check_allowed() passes regardless of session).
       const blob = new Blob([fileBuffer]);
       const form = new FormData();
       form.append('files', blob, filename);
-
       const response = await fetch(`${ACESTEP_API}/upload`, { method: 'POST', body: form });
       if (!response.ok) {
         throw new Error(`Gradio /upload returned ${response.status}`);
       }
-      const uploaded = (await response.json()) as string[];
-      return {
-        path: uploaded[0],
-        orig_name: filename,
-        meta: { _type: 'gradio.FileData' },
-      };
+      const uploadedRaw = (await response.json()) as unknown;
+      const paths: unknown[] = Array.isArray(uploadedRaw)
+        ? uploadedRaw
+        : Array.isArray((uploadedRaw as any)?.files)
+          ? (uploadedRaw as any).files
+          : [];
+      const uploadedPath = typeof paths[0] === 'string' ? paths[0] : null;
+      if (!uploadedPath) {
+        throw new Error(`Gradio /upload returned no file path (got: ${JSON.stringify(uploadedRaw)})`);
+      }
+      return { path: uploadedPath, orig_name: filename, meta: { _type: 'gradio.FileData' } };
     }
+
     if (audioUrl.startsWith('http')) {
       return handle_file(audioUrl);
     }
-    console.warn(`[Gradio] Audio file not found: ${filePath}`);
+
+    console.warn(`[Gradio] Audio file not found: ${localPath}`);
     return null;
   } catch (error) {
-    console.warn(`[Gradio] Failed to prepare audio file ${filePath}:`, error);
+    console.warn(`[Gradio] Failed to prepare audio file ${localPath}:`, error);
     if (audioUrl.startsWith('http')) {
       return handle_file(audioUrl);
     }
