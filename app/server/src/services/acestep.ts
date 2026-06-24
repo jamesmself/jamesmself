@@ -106,10 +106,63 @@ function resolveAudioPath(audioUrl: string): string {
 }
 
 /**
- * Prepare a local audio file for Gradio.
- * Uploads through Gradio's /upload HTTP endpoint so the file is registered
- * in Gradio's session and passes the _check_allowed() security check in
- * Gradio 6.x (which requires files to live inside get_upload_folder()).
+ * Upload raw audio bytes through Gradio's real upload endpoint and return the
+ * server-side path the file was stored at.
+ *
+ * Gradio 5.x/6.x runs a security check (_check_allowed in processing_utils.py)
+ * that rejects any input file path which was not registered through its own
+ * upload endpoint, failing with:
+ *   "Cannot move <file> to the gradio cache dir because it was not uploaded
+ *    by a user."
+ * Copying the file into a temp dir ourselves (the old ref-{timestamp} staging
+ * approach) does NOT satisfy this — only a path returned by the upload endpoint
+ * lives inside get_upload_folder() and passes the check.
+ *
+ * Endpoint note: Gradio 5+ serves its API (upload included) under the
+ * `/gradio_api` prefix, so the route is `${root}/gradio_api/upload`, NOT the
+ * bare `${root}/upload` (which 404s on modern Gradio). We try the official
+ * @gradio/client uploader first — it derives the prefix from the live app
+ * config — then fall back to a direct POST against the prefixed and legacy
+ * routes so this keeps working on Gradio 4.x and 5.x/6.x alike.
+ */
+async function uploadAudioToGradio(blob: Blob, filename: string): Promise<string | null> {
+  // 1) Preferred: the official client uploader knows the correct api_prefix.
+  try {
+    const client = await getGradioClient();
+    const uploadFiles = (client as unknown as {
+      upload_files?: (root: string, files: Blob[]) => Promise<{ files?: string[] }>;
+    }).upload_files;
+    if (typeof uploadFiles === 'function') {
+      const res = await uploadFiles.call(client, ACESTEP_API, [blob]);
+      if (res?.files?.[0]) return res.files[0];
+    }
+  } catch (error) {
+    console.warn('[Gradio] client.upload_files failed, trying direct upload:', error);
+  }
+
+  // 2) Fallback: POST directly. Modern Gradio uses /gradio_api/upload; older
+  //    4.x uses the bare /upload route — attempt both.
+  for (const endpoint of [`${ACESTEP_API}/gradio_api/upload`, `${ACESTEP_API}/upload`]) {
+    try {
+      const form = new FormData();
+      form.append('files', blob, filename);
+      const response = await fetch(endpoint, { method: 'POST', body: form });
+      if (!response.ok) continue;
+      const uploaded = (await response.json()) as string[];
+      if (Array.isArray(uploaded) && uploaded[0]) return uploaded[0];
+    } catch (error) {
+      console.warn(`[Gradio] Direct upload to ${endpoint} failed:`, error);
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Prepare a local audio file (reference_audio / src_audio) for a Gradio
+ * generation call. Local files are pushed through Gradio's upload endpoint so
+ * they pass the _check_allowed() security check; remote URLs are handed to the
+ * client's handle_file() helper, which fetches them server-side.
  */
 async function prepareAudioFile(audioUrl: string | undefined): Promise<unknown> {
   if (!audioUrl) return null;
@@ -121,16 +174,13 @@ async function prepareAudioFile(audioUrl: string | undefined): Promise<unknown> 
       const filename = path.basename(filePath);
       const fileBuffer = await readFile(filePath);
       const blob = new Blob([fileBuffer]);
-      const form = new FormData();
-      form.append('files', blob, filename);
 
-      const response = await fetch(`${ACESTEP_API}/upload`, { method: 'POST', body: form });
-      if (!response.ok) {
-        throw new Error(`Gradio /upload returned ${response.status}`);
+      const uploadedPath = await uploadAudioToGradio(blob, filename);
+      if (!uploadedPath) {
+        throw new Error('Gradio upload endpoint did not return a file path');
       }
-      const uploaded = (await response.json()) as string[];
       return {
-        path: uploaded[0],
+        path: uploadedPath,
         orig_name: filename,
         meta: { _type: 'gradio.FileData' },
       };
