@@ -150,11 +150,19 @@ async function prepareAudioFile(audioUrl: string | undefined): Promise<unknown> 
 }
 
 /**
- * Build named arguments for the Gradio /generation_wrapper endpoint.
- * Keys match the Python function signature in generation_run_wiring.py.
- * gr.State params (is_format_caption, batch states) are handled by Gradio automatically.
+ * Build positional arguments for the Gradio /generation_wrapper endpoint.
+ *
+ * The array order MUST match the inputs list in generation_run_wiring.py exactly
+ * (which maps to generate_with_batch_management in batch_management_wrapper.py).
+ *
+ * Named-kwarg dicts cannot be used here because task_type (index 20) and
+ * is_format_caption (index 48) are gr.State components with no api_name set.
+ * Gradio silently ignores unmatched named kwargs for unlabelled States and falls
+ * back to their defaults — "text2music" and False respectively — making cover,
+ * repaint, and every non-text2music task behave incorrectly. Positional indexing
+ * is the only reliable way to set these values from an external API call.
  */
-async function buildGradioArgs(params: GenerationParams): Promise<Record<string, unknown>> {
+async function buildGradioArgs(params: GenerationParams): Promise<unknown[]> {
   const caption = params.style || 'pop music';
   const prompt = params.customMode ? caption : (params.songDescription || caption);
   const lyrics = params.instrumental ? '' : (params.lyrics || '');
@@ -173,89 +181,93 @@ async function buildGradioArgs(params: GenerationParams): Promise<Record<string,
   const isTurbo = (params.ditModel || '').includes('turbo') && !(params.ditModel || '').includes('merge');
   const taskType = (params.taskType === 'audio2audio' ? 'cover' : params.taskType) || 'text2music';
 
-  return {
-    captions: prompt,
-    lyrics,
-    bpm: params.bpm && params.bpm > 0 ? params.bpm : 0,
-    key_scale: params.keyScale || '',
-    time_signature: params.timeSignature || '',
-    vocal_language: params.vocalLanguage || 'en',
-    inference_steps: Math.min(params.inferenceSteps ?? 8, isTurbo ? 20 : 200),
-    guidance_scale: params.guidanceScale ?? 7.0,
-    random_seed_checkbox: params.randomSeed !== false,
-    seed: String(params.seed ?? -1),
-    reference_audio: referenceAudio,
-    audio_duration: params.duration && params.duration > 0 ? params.duration : -1,
-    batch_size_input: Math.min(Math.max(params.batchSize ?? 1, 1), 16),
-    src_audio: sourceAudio,
-    text2music_audio_code_string: params.audioCodes || '',
-    repainting_start: params.repaintingStart ?? 0.0,
-    repainting_end: params.repaintingEnd ?? -1,
-    instruction_display_gen: params.instruction || (
-      taskType === 'cover' ? 'Generate audio semantic tokens based on the given conditions:' :
+  return [
+    prompt,                                                          //  0  captions
+    lyrics,                                                          //  1  lyrics
+    params.bpm && params.bpm > 0 ? params.bpm : 0,                 //  2  bpm
+    params.keyScale || '',                                           //  3  key_scale
+    params.timeSignature || '',                                      //  4  time_signature
+    params.vocalLanguage || 'en',                                    //  5  vocal_language
+    Math.min(params.inferenceSteps ?? 8, isTurbo ? 20 : 200),      //  6  inference_steps
+    params.guidanceScale ?? 7.0,                                     //  7  guidance_scale
+    params.randomSeed !== false,                                     //  8  random_seed_checkbox
+    String(params.seed ?? -1),                                       //  9  seed
+    referenceAudio,                                                  // 10  reference_audio
+    params.duration && params.duration > 0 ? params.duration : -1,  // 11  audio_duration
+    Math.min(Math.max(params.batchSize ?? 1, 1), 16),               // 12  batch_size_input
+    sourceAudio,                                                     // 13  src_audio
+    params.audioCodes || '',                                         // 14  text2music_audio_code_string
+    params.repaintingStart ?? 0.0,                                   // 15  repainting_start
+    params.repaintingEnd ?? -1,                                      // 16  repainting_end
+    params.instruction || (                                          // 17  instruction_display_gen
+      taskType === 'cover'   ? 'Generate audio semantic tokens based on the given conditions:' :
       taskType === 'repaint' ? 'Repaint the mask area based on the given conditions:' :
-      'Fill the audio semantic mask based on the given conditions:'
+                               'Fill the audio semantic mask based on the given conditions:'
     ),
-    audio_cover_strength: params.audioCoverStrength ?? 1.0,
-    cover_noise_strength: params.coverNoiseStrength ?? 0.0,
-    task_type: taskType,
-    no_fsq: false,
-    use_adg: params.useAdg ?? false,
-    cfg_interval_start: params.cfgIntervalStart ?? 0.0,
-    cfg_interval_end: params.cfgIntervalEnd ?? 1.0,
-    shift: Math.max(params.shift ?? 3.0, 1.0),
-    infer_method: params.inferMethod || 'ode',
-    sampler_mode: params.samplerMode || 'euler',
-    scheduler_type: params.schedulerType || 'linear',
-    velocity_norm_threshold: params.velocityNormThreshold ?? 0.0,
-    velocity_ema_factor: params.velocityEmaFactor ?? 0.0,
-    // DCW (Differential Correction in Wavelet domain) — CVPR 2026 quality boost
-    dcw_enabled: params.dcwEnabled ?? true,
-    dcw_mode: params.dcwMode || 'double',
-    dcw_scaler: params.dcwScaler ?? 0.05,
-    dcw_high_scaler: params.dcwHighScaler ?? 0.02,
-    dcw_wavelet: params.dcwWavelet || 'haar',
-    custom_timesteps: params.customTimesteps || '',
-    audio_format: params.audioFormat || 'mp3',
-    mp3_bitrate: params.mp3Bitrate || '128k',
-    mp3_sample_rate: params.mp3SampleRate ?? 48000,
-    lm_temperature: params.lmTemperature ?? 0.85,
-    think_checkbox: isThinking,
-    lm_cfg_scale: Math.max(params.lmCfgScale ?? 2.0, 1.0),
-    lm_top_k: params.lmTopK ?? 0,
-    lm_top_p: params.lmTopP ?? 0.9,
-    lm_negative_prompt: params.lmNegativePrompt || 'NO USER INPUT',
-    use_cot_metas: useCot ? (params.useCotMetas ?? true) : false,
-    use_cot_caption: useCot ? (params.useCotCaption ?? true) : false,
-    use_cot_language: useCot ? (params.useCotLanguage ?? true) : false,
-    constrained_decoding_debug: params.constrainedDecodingDebug ?? false,
-    allow_lm_batch: params.allowLmBatch ?? true,
-    auto_score: params.getScores ?? false,
-    auto_lrc: params.getLrc ?? false,
-    score_scale: params.scoreScale ?? 0.5,
-    lm_batch_chunk_size: params.lmBatchChunkSize ?? 8,
-    track_name: params.trackName || null,
-    complete_track_classes: params.completeTrackClasses || [],
-    enable_normalization: params.enableNormalization ?? true,
-    normalization_db: params.normalizationDb ?? -1.0,
-    fade_in_duration: params.fadeInDuration ?? 0.0,
-    fade_out_duration: params.fadeOutDuration ?? 0.0,
-    latent_shift: params.latentShift ?? 0.0,
-    latent_rescale: params.latentRescale ?? 1.0,
-    repaint_mode: params.repaintMode || 'balanced',
-    repaint_strength: params.repaintStrength ?? 0.5,
-    // Retake — variance-preserving blend with an independent noise draw
-    retake_variance: params.retakeVariance ?? 0.0,
-    retake_seed: params.retakeSeed ?? -1,
-    // Flow-edit (#1156) — text-edit overlay morphing src toward target
-    flow_edit_morph: params.flowEditMorph ?? false,
-    flow_edit_source_caption: params.flowEditSourceCaption ?? '',
-    flow_edit_source_lyrics: params.flowEditSourceLyrics ?? '',
-    flow_edit_n_min: params.flowEditNMin ?? 0.0,
-    flow_edit_n_max: params.flowEditNMax ?? 1.0,
-    flow_edit_n_avg: params.flowEditNAvg ?? 1,
-    autogen_checkbox: params.autogen ?? false,
-  };
+    params.audioCoverStrength ?? 1.0,                               // 18  audio_cover_strength
+    params.coverNoiseStrength ?? 0.0,                               // 19  cover_noise_strength
+    taskType,                                                        // 20  task_type  (gr.State — no api_name, must be positional)
+    false,                                                           // 21  no_fsq
+    params.useAdg ?? false,                                         // 22  use_adg
+    params.cfgIntervalStart ?? 0.0,                                 // 23  cfg_interval_start
+    params.cfgIntervalEnd ?? 1.0,                                   // 24  cfg_interval_end
+    Math.max(params.shift ?? 3.0, 1.0),                            // 25  shift
+    params.inferMethod || 'ode',                                    // 26  infer_method
+    params.samplerMode || 'euler',                                  // 27  sampler_mode
+    params.velocityNormThreshold ?? 0.0,                            // 28  velocity_norm_threshold
+    params.velocityEmaFactor ?? 0.0,                                // 29  velocity_ema_factor
+    params.dcwEnabled ?? true,                                      // 30  dcw_enabled
+    params.dcwMode || 'double',                                     // 31  dcw_mode
+    params.dcwScaler ?? 0.05,                                       // 32  dcw_scaler
+    params.dcwHighScaler ?? 0.02,                                   // 33  dcw_high_scaler
+    params.dcwWavelet || 'haar',                                    // 34  dcw_wavelet
+    params.customTimesteps || '',                                    // 35  custom_timesteps
+    params.audioFormat || 'mp3',                                    // 36  audio_format
+    params.mp3Bitrate || '128k',                                    // 37  mp3_bitrate
+    params.mp3SampleRate ?? 48000,                                  // 38  mp3_sample_rate
+    params.lmTemperature ?? 0.85,                                   // 39  lm_temperature
+    isThinking,                                                      // 40  think_checkbox
+    Math.max(params.lmCfgScale ?? 2.0, 1.0),                      // 41  lm_cfg_scale
+    params.lmTopK ?? 0,                                             // 42  lm_top_k
+    params.lmTopP ?? 0.9,                                           // 43  lm_top_p
+    params.lmNegativePrompt || '',                                  // 44  lm_negative_prompt
+    useCot ? (params.useCotMetas ?? true) : false,                 // 45  use_cot_metas
+    useCot ? (params.useCotCaption ?? true) : false,               // 46  use_cot_caption
+    useCot ? (params.useCotLanguage ?? true) : false,              // 47  use_cot_language
+    false,                                                           // 48  is_format_caption  (gr.State — no api_name, must be positional)
+    params.constrainedDecodingDebug ?? false,                       // 49  constrained_decoding_debug
+    params.allowLmBatch ?? true,                                    // 50  allow_lm_batch
+    params.getScores ?? false,                                      // 51  auto_score
+    params.getLrc ?? false,                                         // 52  auto_lrc
+    params.scoreScale ?? 0.5,                                       // 53  score_scale
+    params.lmBatchChunkSize ?? 8,                                   // 54  lm_batch_chunk_size
+    params.trackName || null,                                        // 55  track_name
+    params.completeTrackClasses || [],                              // 56  complete_track_classes
+    params.enableNormalization ?? true,                             // 57  enable_normalization
+    params.normalizationDb ?? -1.0,                                 // 58  normalization_db
+    params.fadeInDuration ?? 0.0,                                   // 59  fade_in_duration
+    params.fadeOutDuration ?? 0.0,                                  // 60  fade_out_duration
+    params.latentShift ?? 0.0,                                      // 61  latent_shift
+    params.latentRescale ?? 1.0,                                    // 62  latent_rescale
+    params.repaintMode || 'balanced',                               // 63  repaint_mode
+    params.repaintStrength ?? 0.5,                                  // 64  repaint_strength
+    params.retakeVariance ?? 0.0,                                   // 65  retake_variance
+    params.retakeSeed ?? -1,                                        // 66  retake_seed
+    params.flowEditMorph ?? false,                                  // 67  flow_edit_morph
+    params.flowEditSourceCaption ?? '',                             // 68  flow_edit_source_caption
+    params.flowEditSourceLyrics ?? '',                              // 69  flow_edit_source_lyrics
+    params.flowEditNMin ?? 0.0,                                     // 70  flow_edit_n_min
+    params.flowEditNMax ?? 1.0,                                     // 71  flow_edit_n_max
+    params.flowEditNAvg ?? 1,                                       // 72  flow_edit_n_avg
+    params.autogen ?? false,                                        // 73  autogen_checkbox
+    // Batch-management gr.State values (indices 74-77).  For a single API call the
+    // UI-managed session state is absent; pass the same zero/empty defaults that the
+    // Gradio UI starts with so batch logic is a no-op.
+    0,                                                               // 74  current_batch_index  (gr.State)
+    0,                                                               // 75  total_batches         (gr.State)
+    [],                                                              // 76  batch_queue           (gr.State)
+    {},                                                              // 77  generation_params_state (gr.State)
+  ];
 }
 
 /**
