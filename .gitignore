@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.js.map
+uploads/
+app/server/public/audio/*.mp3
+app/server/public/audio/*.wav
+app/server/public/audio/*.flac
+app/server/public/audio/*.ogg
+.env
+.env.local
